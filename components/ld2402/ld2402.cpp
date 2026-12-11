@@ -123,7 +123,10 @@ void LD2402Component::dump_config() {
                 "  Output mode: basic text\n"
                 "  Presence timeout: %u s\n"
                 "  Max gate distance: %u",
-                this->firmware_ver_, this->config_presence_timeout_, this->config_max_gate_distance_);
+                this->firmware_ver_, this->current_config.timeout, this->current_config.max_gate);
+  if (this->config_presence_timeout_.has_value() || this->config_max_gate_distance_.has_value()) {
+    ESP_LOGCONFIG(TAG, "  YAML overrides radar settings at boot (presence_timeout / max_gate_distance)");
+  }
 #ifdef USE_NUMBER
   ESP_LOGCONFIG(TAG, "Number:");
   LOG_NUMBER("  ", "Gate Timeout:", this->gate_timeout_number_);
@@ -186,9 +189,18 @@ void LD2402Component::configure_() {
     }
   }
 
-  this->current_config.max_gate = this->config_max_gate_distance_;
-  this->current_config.timeout = this->config_presence_timeout_;
-  this->set_max_distance_and_timeout(this->config_max_gate_distance_, this->config_presence_timeout_);
+  // The radar's stored values are the source of truth. YAML only overrides them when explicitly configured.
+  const uint16_t want_max_gate = this->config_max_gate_distance_.value_or(this->current_config.max_gate);
+  const uint16_t want_timeout = this->config_presence_timeout_.value_or(this->current_config.timeout);
+  if (want_max_gate != this->current_config.max_gate || want_timeout != this->current_config.timeout) {
+    ESP_LOGI(TAG, "Applying YAML override: max gate %u -> %u, timeout %u -> %u s", this->current_config.max_gate,
+             want_max_gate, this->current_config.timeout, want_timeout);
+    this->current_config.max_gate = want_max_gate;
+    this->current_config.timeout = want_timeout;
+    this->set_max_distance_and_timeout(want_max_gate, want_timeout);
+  }
+  ESP_LOGI(TAG, "Radar settings: max gate %u, presence timeout %u s", this->current_config.max_gate,
+           this->current_config.timeout);
 
   memcpy(&this->new_config, &this->current_config, sizeof(this->current_config));
   this->set_mode_(CMD_SYSTEM_MODE_BASIC);

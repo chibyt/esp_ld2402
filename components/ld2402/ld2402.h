@@ -207,8 +207,9 @@ class LD2402Component : public Component, public uart::UARTDevice {
   float auto_trigger_coefficient_{3.0f};
   float auto_hold_coefficient_{3.0f};
   float auto_micro_coefficient_{3.0f};
-  uint16_t config_presence_timeout_{30};
-  uint16_t config_max_gate_distance_{85};
+  // Set only when given in YAML; otherwise the radar's stored values are kept.
+  optional<uint16_t> config_presence_timeout_{};
+  optional<uint16_t> config_max_gate_distance_{};
   bool presence_{false};
   bool presence_known_{false};
   bool configured_{false};

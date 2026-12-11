@@ -32,10 +32,12 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_AUTO_MICRO_COEFFICIENT, default=3.0): cv.float_range(
                 min=1.0, max=20.0
             ),
-            cv.Optional(CONF_PRESENCE_TIMEOUT, default=30): cv.All(
+            # No defaults: when omitted, the value stored in the radar is kept
+            # (so changes made from Home Assistant persist across reboots).
+            cv.Optional(CONF_PRESENCE_TIMEOUT): cv.All(
                 cv.int_, cv.Range(min=30, max=600)
             ),
-            cv.Optional(CONF_MAX_GATE_DISTANCE, default=85): cv.All(
+            cv.Optional(CONF_MAX_GATE_DISTANCE): cv.All(
                 cv.int_, cv.Range(min=7, max=100)
             ),
         }
@@ -60,5 +62,7 @@ async def to_code(config):
     cg.add(var.set_auto_trigger_coefficient(config[CONF_AUTO_TRIGGER_COEFFICIENT]))
     cg.add(var.set_auto_hold_coefficient(config[CONF_AUTO_HOLD_COEFFICIENT]))
     cg.add(var.set_auto_micro_coefficient(config[CONF_AUTO_MICRO_COEFFICIENT]))
-    cg.add(var.set_presence_timeout(config[CONF_PRESENCE_TIMEOUT]))
-    cg.add(var.set_max_gate_distance(config[CONF_MAX_GATE_DISTANCE]))
+    if CONF_PRESENCE_TIMEOUT in config:
+        cg.add(var.set_presence_timeout(config[CONF_PRESENCE_TIMEOUT]))
+    if CONF_MAX_GATE_DISTANCE in config:
+        cg.add(var.set_max_gate_distance(config[CONF_MAX_GATE_DISTANCE]))
