@@ -5,7 +5,7 @@
 
 namespace esphome::ld2402 {
 
-class LD2402TextSensor : public LD2402Listener, public Component, text_sensor::TextSensor {
+class LD2402TextSensor : public LD2402Listener, public Component {
  public:
   void dump_config() override;
   void set_fw_version_text_sensor(text_sensor::TextSensor *tsensor) { this->fw_version_text_sensor_ = tsensor; };

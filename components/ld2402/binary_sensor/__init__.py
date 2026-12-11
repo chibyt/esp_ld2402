@@ -17,30 +17,27 @@ LD2402BinarySensor = ld2402_ns.class_(
 
 ICON_SHIELD_ACCOUNT = "mdi:shield-account"
 
+CONF_PRESENCE_OFF_DELAY = "presence_off_delay"
 CONF_PRESENCE_SETTLE = "presence_settle"
 
 
-def _validate_settle(value):
-    value = cv.time_period(value)
-    ms = value.total_milliseconds
-    if ms < 0 or ms > 60000:
-        raise cv.Invalid("Settle must be between 0ms and 60s")
+def _validate_off_delay(value):
+    value = cv.positive_time_period_milliseconds(value)
+    if value.total_milliseconds > 60000:
+        raise cv.Invalid("presence_off_delay must be between 0ms and 60s")
     return value
 
 
-_SETTLE_SCHEMA = _validate_settle
-
-
-def _inject_settle_filters(config):
+def _inject_off_delay_filter(config):
     if CONF_HAS_TARGET not in config:
         return config
     if CONF_FILTERS in config[CONF_HAS_TARGET]:
         return config
-    settle = config[CONF_PRESENCE_SETTLE]
-    if settle.total_milliseconds == 0:
+    off_delay = config[CONF_PRESENCE_OFF_DELAY]
+    if off_delay.total_milliseconds == 0:
         return config
     ent = dict(config[CONF_HAS_TARGET])
-    ent[CONF_FILTERS] = validate_filters([{"settle": settle}])
+    ent[CONF_FILTERS] = validate_filters([{"delayed_off": off_delay}])
     config[CONF_HAS_TARGET] = ent
     return config
 
@@ -50,14 +47,18 @@ CONFIG_SCHEMA = cv.All(
         {
             cv.GenerateID(): cv.declare_id(LD2402BinarySensor),
             cv.GenerateID(CONF_LD2402_ID): cv.use_id(LD2402Component),
-            cv.Optional(CONF_PRESENCE_SETTLE, default="1s"): _SETTLE_SCHEMA,
+            cv.Optional(CONF_PRESENCE_OFF_DELAY, default="0ms"): _validate_off_delay,
+            cv.Optional(CONF_PRESENCE_SETTLE): cv.invalid(
+                "presence_settle was removed because it could delay ON when someone re-enters; "
+                "use presence_off_delay instead (ON is never delayed)"
+            ),
             cv.Optional(CONF_HAS_TARGET): binary_sensor.binary_sensor_schema(
                 device_class=DEVICE_CLASS_OCCUPANCY,
                 icon=ICON_SHIELD_ACCOUNT,
             ),
         }
     ),
-    _inject_settle_filters,
+    _inject_off_delay_filter,
 )
 
 

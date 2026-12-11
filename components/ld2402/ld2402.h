@@ -64,8 +64,8 @@ class LD2402Component : public Component, public uart::UARTDevice {
   };
 
   struct RegConfigT {
-    uint32_t move_thresh[TOTAL_GATES];
-    uint32_t still_thresh[TOTAL_GATES];
+    uint32_t move_thresh[TOTAL_GATES]{};
+    uint32_t still_thresh[TOTAL_GATES]{};
     uint16_t max_gate{0};
     uint16_t timeout{0};
   };
@@ -96,7 +96,6 @@ class LD2402Component : public Component, public uart::UARTDevice {
         threshold_serial_to_host(this->new_config.still_thresh[gate]));
   };
   void init_gate_config_numbers();
-  void refresh_gate_config_numbers();
 #endif
 #ifdef USE_BUTTON
   void set_apply_config_button(button::Button *button) { this->apply_config_button_ = button; };
@@ -127,7 +126,7 @@ class LD2402Component : public Component, public uart::UARTDevice {
 
   float gate_move_sensitivity_factor{0.5};
   float gate_still_sensitivity_factor{0.5};
-  int32_t last_periodic_millis{0};
+  uint32_t last_periodic_millis{0};
   RegConfigT current_config;
   RegConfigT new_config;
 #ifdef USE_BUTTON
@@ -150,6 +149,8 @@ class LD2402Component : public Component, public uart::UARTDevice {
     volatile bool ack;
   };
 
+  void configure_();
+  void send_config_exit_();
   void get_firmware_version_();
   int get_gate_threshold_(uint8_t gate);
   int get_max_distance_and_timeout_();
@@ -209,6 +210,9 @@ class LD2402Component : public Component, public uart::UARTDevice {
   uint16_t config_presence_timeout_{30};
   uint16_t config_max_gate_distance_{85};
   bool presence_{false};
+  bool presence_known_{false};
+  bool configured_{false};
+  uint8_t configure_attempts_{0};
   CmdReplyT cmd_reply_;
   std::vector<LD2402Listener *> listeners_{};
 };

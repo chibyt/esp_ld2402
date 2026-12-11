@@ -72,6 +72,9 @@ static constexpr uint16_t CMD_AUTO_THRESHOLD_PROGRESS = 0x000A;
 static constexpr uint16_t CMD_AUTO_THRESHOLD_INTERFERENCE = 0x0014;
 static constexpr uint16_t CMD_SAVE_PARAMS = 0x00FD;
 static constexpr uint32_t CALIBRATION_POLL_INTERVAL_MS = 5000;
+// The radar ignores commands during its ~10 s power-on self-check.
+static constexpr uint32_t CONFIGURE_RETRY_MS = 10000;
+static constexpr uint8_t CONFIGURE_MAX_ATTEMPTS = 4;
 
 static constexpr uint8_t CMD_ABD_DATA_REPLY_SIZE = 0x04;
 static constexpr uint8_t CMD_ABD_DATA_REPLY_START = 0x0A;
@@ -86,10 +89,6 @@ static constexpr uint16_t CMD_TIMEOUT_REG = 0x0004;
 static constexpr uint16_t CMD_GATE_MOVE_THRESH[TOTAL_GATES] = {0x0010, 0x0011, 0x0012, 0x0013, 0x0014, 0x0015,
                                                                0x0016, 0x0017, 0x0018, 0x0019, 0x001A, 0x001B,
                                                                0x001C, 0x001D, 0x001E, 0x001F};
-// Motion-low / hold threshold parameter IDs (0x0020–0x002F); not used by current write path yet.
-static constexpr uint16_t CMD_GATE_HOLD_THRESH[TOTAL_GATES] = {0x0020, 0x0021, 0x0022, 0x0023, 0x0024, 0x0025,
-                                                               0x0026, 0x0027, 0x0028, 0x0029, 0x002A, 0x002B,
-                                                               0x002C, 0x002D, 0x002E, 0x002F};
 static constexpr uint16_t CMD_GATE_STILL_THRESH[TOTAL_GATES] = {0x0030, 0x0031, 0x0032, 0x0033, 0x0034, 0x0035,
                                                                 0x0036, 0x0037, 0x0038, 0x0039, 0x003A, 0x003B,
                                                                 0x003C, 0x003D, 0x003E, 0x003F};
@@ -114,15 +113,6 @@ static constexpr const char *const ERR_MESSAGE[] = {
     "Unknown",
     "Timeout",
 };
-
-static uint8_t calc_checksum(void *data, size_t size) {
-  uint8_t checksum = 0;
-  uint8_t *data_bytes = (uint8_t *) data;
-  for (size_t i = 0; i < size; i++) {
-    checksum ^= data_bytes[i];  // XOR operation
-  }
-  return checksum;
-}
 
 float LD2402Component::get_setup_priority() const { return setup_priority::BUS; }
 
@@ -154,25 +144,32 @@ void LD2402Component::dump_config() {
 void LD2402Component::setup() {
   delay(500);
   this->drain_uart_();
+  this->configure_();
+}
 
-  uint8_t error = LD2402_ERROR_TIMEOUT;
-  for (uint8_t attempt = 0; attempt < 3; attempt++) {
-    if (attempt > 0) {
-      delay(500);
-      this->drain_uart_();
+// Presence parsing never depends on this succeeding: the radar reports OFF/distance text with its stored settings.
+void LD2402Component::configure_() {
+  this->configure_attempts_++;
+  auto retry = [this](const char *reason) {
+    this->send_config_exit_();
+    this->status_set_warning();
+    if (this->configure_attempts_ < CONFIGURE_MAX_ATTEMPTS) {
+      ESP_LOGW(TAG, "%s (attempt %u/%u); presence reporting continues, retrying in %u s", reason,
+               this->configure_attempts_, CONFIGURE_MAX_ATTEMPTS, static_cast<unsigned>(CONFIGURE_RETRY_MS / 1000));
+      this->set_timeout("configure", CONFIGURE_RETRY_MS, [this]() { this->configure_(); });
+    } else {
+      ESP_LOGE(TAG, "Radar configuration failed; running with the radar's stored settings");
     }
-    error = this->set_config_mode(true);
-    if (error == 0) {
-      break;
-    }
-    ESP_LOGW(TAG, "Config mode enable attempt %u timed out", attempt + 1);
-  }
-  if (error != 0) {
-    ESP_LOGE(TAG, "LD2402 config mode enable failed after retries");
-    this->mark_failed();
+  };
+  if (this->set_config_mode(true) != 0) {
+    retry("No reply to config mode");
     return;
   }
-  this->get_max_distance_and_timeout_();
+  // A failed read would leave 0 in current_config, which Apply & Save would then write to the radar.
+  if (this->get_max_distance_and_timeout_() != 0) {
+    retry("Reading max distance/timeout failed");
+    return;
+  }
   this->get_firmware_version_();
   const char *pfw = this->firmware_ver_;
   std::string fw_str(pfw);
@@ -183,7 +180,10 @@ void LD2402Component::setup() {
 
   for (uint8_t gate = 0; gate < TOTAL_GATES; gate++) {
     delay_microseconds_safe(125);
-    this->get_gate_threshold_(gate);
+    if (this->get_gate_threshold_(gate) != 0) {
+      retry("Reading gate thresholds failed");
+      return;
+    }
   }
 
   this->current_config.max_gate = this->config_max_gate_distance_;
@@ -197,18 +197,33 @@ void LD2402Component::setup() {
 #endif
   this->set_system_mode(this->system_mode_);
   this->set_config_mode(false);
+  this->configured_ = true;
+  this->status_clear_warning();
+}
+
+void LD2402Component::send_config_exit_() {
+  // Fire-and-forget: if the enable was received but its ACK lost, the radar would stay silent in config mode.
+  CmdFrameT cmd_frame;
+  cmd_frame.header = CMD_FRAME_HEADER;
+  cmd_frame.command = CMD_DISABLE_CONF;
+  cmd_frame.footer = CMD_FRAME_FOOTER;
+  this->write_cmd_frame_(cmd_frame);
 }
 
 void LD2402Component::apply_config_action() {
-  const uint8_t checksum = calc_checksum(&this->new_config, sizeof(this->new_config));
-  if (checksum == calc_checksum(&this->current_config, sizeof(this->current_config))) {
+  if (!this->configured_) {
+    ESP_LOGW(TAG, "Radar settings were never read; refusing to write unknown values");
+    return;
+  }
+  if (memcmp(&this->new_config, &this->current_config, sizeof(this->current_config)) == 0) {
     ESP_LOGD(TAG, "No configuration change detected");
     return;
   }
   ESP_LOGD(TAG, "Applying and saving configuration");
-  if (this->set_config_mode(true) == LD2402_ERROR_TIMEOUT) {
+  if (this->set_config_mode(true) != 0) {
     ESP_LOGE(TAG, ESP_LOG_MSG_COMM_FAIL);
-    this->mark_failed();
+    this->send_config_exit_();
+    this->status_set_warning();
     return;
   }
   this->set_max_distance_and_timeout(this->new_config.max_gate, this->new_config.timeout);
@@ -229,16 +244,15 @@ void LD2402Component::apply_config_action() {
 
 void LD2402Component::factory_reset_action() {
   ESP_LOGD(TAG, "Setting factory defaults");
-  if (this->set_config_mode(true) == LD2402_ERROR_TIMEOUT) {
+  if (this->set_config_mode(true) != 0) {
     ESP_LOGE(TAG, ESP_LOG_MSG_COMM_FAIL);
-    this->mark_failed();
+    this->send_config_exit_();
+    this->status_set_warning();
     return;
   }
+  this->new_config.max_gate = FACTORY_MAX_GATE;
+  this->new_config.timeout = FACTORY_TIMEOUT;
   this->set_max_distance_and_timeout(FACTORY_MAX_GATE, FACTORY_TIMEOUT);
-#ifdef USE_NUMBER
-  this->gate_timeout_number_->state = FACTORY_TIMEOUT;
-  this->max_gate_distance_number_->state = FACTORY_MAX_GATE;
-#endif
   for (uint8_t gate = 0; gate < TOTAL_GATES; gate++) {
     this->new_config.move_thresh[gate] = FACTORY_MOVE_THRESH[gate];
     this->new_config.still_thresh[gate] = FACTORY_STILL_THRESH[gate];
@@ -247,10 +261,13 @@ void LD2402Component::factory_reset_action() {
   }
   memcpy(&this->current_config, &this->new_config, sizeof(this->new_config));
   this->set_system_mode(this->system_mode_);
+  if (this->save_params_to_flash_() != 0) {
+    ESP_LOGE(TAG, "Failed to save parameters to flash");
+  }
   this->set_config_mode(false);
+  this->configured_ = true;
 #ifdef USE_NUMBER
   this->init_gate_config_numbers();
-  this->refresh_gate_config_numbers();
 #endif
 }
 
@@ -261,9 +278,10 @@ void LD2402Component::auto_calibrate_action() {
   }
   ESP_LOGI(TAG, "Starting auto-threshold calibration (trigger=%.1f hold=%.1f micro=%.1f)",
            this->auto_trigger_coefficient_, this->auto_hold_coefficient_, this->auto_micro_coefficient_);
-  if (this->set_config_mode(true) == LD2402_ERROR_TIMEOUT) {
+  if (this->set_config_mode(true) != 0) {
     ESP_LOGE(TAG, ESP_LOG_MSG_COMM_FAIL);
-    this->mark_failed();
+    this->send_config_exit_();
+    this->status_set_warning();
     return;
   }
   if (this->start_auto_threshold_() != 0) {
@@ -345,10 +363,15 @@ void LD2402Component::handle_text_line_(const char *line) {
   ESP_LOGV(TAG, "Text: %s", line);
 
   auto publish_presence = [this](bool presence) {
-    if (this->presence_ == presence) {
+    if (this->presence_known_ && this->presence_ == presence) {
       return;
     }
+    this->presence_known_ = true;
     this->set_presence_(presence);
+    if (presence) {
+      // Let the first distance of a new detection through immediately.
+      this->last_periodic_millis = App.get_loop_component_start_time() - REFRESH_RATE_MS;
+    }
     for (auto &listener : this->listeners_) {
       listener->on_presence(presence);
     }
@@ -378,7 +401,7 @@ void LD2402Component::handle_text_line_(const char *line) {
   publish_presence(true);
   this->set_distance_(distance.value());
 
-  const int32_t current_millis = App.get_loop_component_start_time();
+  const uint32_t current_millis = App.get_loop_component_start_time();
   if (current_millis - this->last_periodic_millis >= REFRESH_RATE_MS) {
     this->last_periodic_millis = current_millis;
     for (auto &listener : this->listeners_) {
@@ -521,7 +544,9 @@ void LD2402Component::readline_(int rx_data, uint8_t *buffer, int len, uint8_t &
     return;
   }
 
-  this->process_text_lines_(buffer, buffer_pos);
+  if (rx_data == '\n') {
+    this->process_text_lines_(buffer, buffer_pos);
+  }
 }
 
 void LD2402Component::read_batch_(std::span<uint8_t, MAX_LINE_LENGTH> buffer) {
@@ -1008,12 +1033,6 @@ void LD2402Component::init_gate_config_numbers() {
     }
   }
 }
-
-void LD2402Component::refresh_gate_config_numbers() {
-  this->gate_timeout_number_->publish_state(this->new_config.timeout);
-  this->max_gate_distance_number_->publish_state(this->new_config.max_gate);
-}
-
 #endif
 
 }  // namespace esphome::ld2402
